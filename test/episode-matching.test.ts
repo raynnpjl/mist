@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { createApp } from "../src/app.js";
 import { AddonService } from "../src/service.js";
 import { MetadataResolver } from "../src/metadata.js";
+import { MediaInspector, type MediaProbe } from "../src/media.js";
 import { createProviders } from "../src/providers.js";
 import { HlsPlaylists } from "../src/hls.js";
 import { defaultSettings, parseSettings } from "../src/settings.js";
@@ -18,14 +19,18 @@ const episodes = [
   { episode_number: 5, name: "最后一站", air_date: "2024-01-19" }
 ];
 
-function seasonFixture(lines: string[][], name = "冬日之旅", aliases: string[] = [], catalog = episodes, seriesName = "冬日之旅") {
+function seasonFixture(lines: string[][], name = "冬日之旅", aliases: string[] = [], catalog = episodes, seriesName = "冬日之旅",
+  playlists: Record<string, string> = {}, probe?: MediaProbe) {
   const vod = drama(1, { vod_name: name, vod_year: "2023", type_name: "大陆综艺", vod_play_from: lines.map(() => "m3u8").join("$$$"),
     vod_play_url: lines.map(line => line.join("#")).join("$$$") });
   const fixture = fixtures([vod], 1);
   const requests: string[] = [];
   const fetcher: typeof fetch = async (input, options) => {
     const url = new URL(String(input));
-    if (url.hostname !== "api.themoviedb.org") return fixture.fetcher(input, options);
+    if (url.hostname !== "api.themoviedb.org") {
+      const body = playlists[url.pathname];
+      return body === undefined ? fixture.fetcher(input, options) : new Response(body);
+    }
     requests.push(url.pathname);
     if (url.pathname.endsWith("/season/1")) return Response.json({ season_number: 1, air_date: "2023-12-22", episodes: catalog });
     if (url.pathname.includes("/episode/")) return Response.json(catalog[Number(url.pathname.split("/").at(-1)) - 1]);
@@ -34,8 +39,9 @@ function seasonFixture(lines: string[][], name = "冬日之旅", aliases: string
   };
   const providers = createProviders(TEST_SOURCES.slice(0, 1), fetcher);
   const metadata = new MetadataResolver(fetcher, "test-key");
-  return { fetcher, requests, providers, inspector: fixture.inspector, providerRequests: fixture.requests, create: (extras = false) =>
-    new AddonService(providers, metadata, fetcher, fixture.inspector, undefined, undefined, false, undefined, extras) };
+  const inspector = new MediaInspector(fetcher, probe ?? fixture.probe);
+  return { fetcher, requests, providers, inspector, providerRequests: fixture.requests, create: (extras = false) =>
+    new AddonService(providers, metadata, fetcher, inspector, undefined, undefined, false, undefined, extras) };
 }
 
 test("season evidence resolves January MMDD, missing episodes and an anchored finale without counting extras", async () => {
@@ -93,6 +99,31 @@ test("contradictory number/date claims, out-of-order broadcasts and duplicate id
   ]]).create();
   for (const [episode, paths] of [[1, ["/one.m3u8"]], [2, []], [3, []], [4, ["/four.m3u8"]], [5, []]] as const) {
     assert.deepEqual((await service.streams("series", `tmdb:210757:1:${episode}`)).map(stream => new URL(stream.url).pathname), paths);
+  }
+});
+
+test("identically labelled short clips stay out of full episode results when runtime proves the difference", async () => {
+  const playlist = (seconds: number, complete = true) => ["#EXTM3U", "#EXT-X-TARGETDURATION:10",
+    '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+    ...Array.from({ length: seconds / 10 }, (_, i) => ["#EXTINF:10,", `${i}.ts`]).flat(),
+    ...(complete ? ["#EXT-X-ENDLIST"] : [])].join("\n");
+  const fixture = seasonFixture([[
+    "第1期$https://video.example/clip.m3u8",
+    "第1期$https://video.example/full.m3u8",
+    "第1期$https://video.example/alternate.m3u8",
+    "第1期$https://video.example/open.m3u8",
+    "第1期会员加更$https://video.example/extra.m3u8"
+  ], ["第1期$https://video.example/other-line.m3u8"]], undefined, [], episodes, undefined, {
+    "/clip.m3u8": playlist(500), "/full.m3u8": playlist(4960), "/alternate.m3u8": playlist(4840),
+    "/open.m3u8": playlist(500, false), "/extra.m3u8": playlist(500), "/other-line.m3u8": playlist(500)
+  }, async url => {
+    if (["/full.m3u8", "/alternate.m3u8"].includes(new URL(url).pathname)) throw new Error("Probe unavailable");
+    return { reachable: true, height: 1080 };
+  });
+  const paths = ["/open.m3u8", "/other-line.m3u8", "/full.m3u8", "/alternate.m3u8"];
+  for (const extras of [false, true]) {
+    const streams = await fixture.create(extras).streams("series", "tmdb:210757:1:1");
+    assert.deepEqual(streams.map(stream => new URL(stream.url).pathname), extras ? [...paths, "/extra.m3u8"] : paths);
   }
 });
 

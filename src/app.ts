@@ -12,7 +12,7 @@ import { accessGate } from "./access.js";
 import { observeLoading } from "./loading.js";
 
 export const manifest: Manifest & { stremioAddonsConfig: { issuer: string; signature: string } } = {
-  id: "org.mist.chinese", version: "1.5.4", name: "Mist",
+  id: "org.mist.chinese", version: "1.5.5", name: "Mist",
   description: "HTTP Addon for chinese content",
   stremioAddonsConfig: {
     issuer: "https://stremio-addons.net",
