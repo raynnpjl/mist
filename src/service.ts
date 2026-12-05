@@ -16,6 +16,7 @@ interface Candidate { url: string; source: Provider["source"]; group: string; la
   inferredLabel?: string; filename?: string; videoSize?: number; displayName?: string; host?: string; subtitles?: string; headers?: Record<string, string>; averageBitrate?: number }
 
 const matchRank = (candidate: Candidate) => Number(Boolean(candidate.edition)) * 2 + Number(Boolean(candidate.inferredLabel));
+const shortClipLimit = 15 * 60;
 
 function present(candidate: Candidate, title: Title, request: VideoRequest, info: MediaInfo): DirectStream {
   const quality = info.height ? `${Math.round(info.height)}p` : "Unknown";
@@ -149,13 +150,35 @@ export class AddonService {
         else byLabel.set(lineLabel, [item]);
       }
       const repeated = [...groups.values()].flatMap(byLabel => [...byLabel.values()]).filter(group => group.length > 1);
-      const clips = await Promise.all(repeated.map(async group => {
-        const durations = await Promise.all(group.map(async ({ candidate, media }) =>
-          media.vodDuration ?? await this.inspector.readVodDuration(candidate.url, signal) ?? 0));
-        const longest = durations.reduce((max, duration) => Math.max(max, duration), 0);
-        return group.filter((_, index) => durations[index] > 0 && durations[index] <= 15 * 60 && durations[index] * 4 < longest);
+      const hidden = await Promise.all(repeated.map(async group => {
+        const streams = await Promise.all(group.map(async item => ({ item,
+          duration: item.media.vodDuration ?? await this.inspector.readVodDuration(item.candidate.url, signal) ?? 0 })));
+        const longest = streams.reduce((max, { duration }) => Math.max(max, duration), 0);
+        const excluded: typeof group = [];
+        const byDetails = new Map<string, typeof streams>();
+        for (const stream of streams) {
+          const { item, duration } = stream;
+          if (duration > 0 && duration <= shortClipLimit && duration * 4 < longest) {
+            excluded.push(item);
+            continue;
+          }
+          const { media } = item;
+          const details = JSON.stringify([media.height, media.width, media.bitrate, media.subtitles,
+            media.videoCodec, media.audioCodec, media.channelLayout]);
+          const copies = byDetails.get(details);
+          if (copies) copies.push(stream);
+          else byDetails.set(details, [stream]);
+        }
+        for (const copies of byDetails.values()) {
+          if (copies.length < 2) continue;
+          // Keep verified alternatives. For indistinguishable cards with no full runtime, use the provider's order.
+          const measured = copies.filter(({ duration }) => duration > 0);
+          const retained = new Set(measured.length > 1 || (measured[0]?.duration ?? 0) > shortClipLimit ? measured : copies.slice(0, 1));
+          for (const copy of copies) if (!retained.has(copy)) excluded.push(copy.item);
+        }
+        return excluded;
       }));
-      const excluded = new Set(clips.flat());
+      const excluded = new Set(hidden.flat());
       return inspected.filter(item => !excluded.has(item));
     })));
     if (results.length && results.every(r => r.status === "rejected")) throw new Error("All stream providers are temporarily unavailable");

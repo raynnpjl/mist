@@ -148,6 +148,24 @@ test("duplicate labels trigger a playlist-only runtime retry after a detail time
   assert.deepEqual(probes.sort(), ["/clip.m3u8", "/full.m3u8"]);
 });
 
+test("duplicate labels with no stream details leave one card in provider order", async () => {
+  const unavailable = () => { throw new DOMException("Playlist timed out", "TimeoutError"); };
+  const fixture = seasonFixture([[
+    "第1期$https://video.example/full.m3u8",
+    "第1期$https://video.example/clip.m3u8",
+    "第1期$https://video.example/alternate.m3u8"
+  ]], undefined, [], episodes, undefined, {
+    "/full.m3u8": unavailable, "/clip.m3u8": unavailable, "/alternate.m3u8": unavailable
+  }, async url => {
+    if (new URL(url).pathname === "/alternate.m3u8") return { reachable: true, height: 720 };
+    throw new Error("Probe unavailable");
+  });
+
+  const streams = await fixture.create().streams("series", "tmdb:210757:1:1");
+  assert.deepEqual(streams.map(stream => [new URL(stream.url).pathname, stream.name]),
+    [["/alternate.m3u8", "720P"], ["/full.m3u8", "Unknown"]]);
+});
+
 test("a dated extra can use verified regular evidence on the same line when the catalog omits the date", async () => {
   const service = seasonFixture([[
     "第3期 2024-01-05$https://video.example/three.m3u8",
