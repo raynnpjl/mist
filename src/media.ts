@@ -286,6 +286,16 @@ export class MediaInspector {
     }, waiting);
   }
 
+  async readVodDuration(url: string, caller?: AbortSignal): Promise<number | undefined> {
+    const budget = AbortSignal.timeout(this.timeoutMs);
+    const signal = caller ? AbortSignal.any([caller, budget]) : budget;
+    const info: MediaInfo = { reachable: false };
+    try {
+      await this.inspectPlaylist(url, info, signal);
+      return info.vodDuration;
+    } catch { return undefined; }
+  }
+
   private async inspectActive(url: string, key: string, budgetKey: string, timeoutMs: number, job: AbortSignal): Promise<MediaInfo> {
     let known = this.verified.get(key);
     const recent = canUseFacts(known, timeoutMs) && this.availability.get(identity(key, known.revision));
@@ -506,13 +516,13 @@ export class MediaInspector {
     return result;
   }
 
-  private async inspectPlaylist(url: string, info: MediaInfo, signal: AbortSignal, found: () => void): Promise<PlaylistPath> {
+  private async inspectPlaylist(url: string, info: MediaInfo, signal: AbortSignal, found?: () => void): Promise<PlaylistPath> {
     const lifetimes: string[] = [], snapshots: string[] = [];
     let needsFullCheck = false;
     for (let depth = 0; depth < 4; depth++) {
       const { body, base, hash } = await this.playlists.read(url, signal, "media.http");
       lifetimes.push(url, base);
-      found();
+      found?.();
       const parsed = parsePlaylist(body, base);
       for (const field of ["width", "height", "bitrate", "vodDuration"] as const) if (parsed[field]) info[field] = parsed[field];
       if (parsed.subtitles) info.subtitles = parsed.subtitles;
