@@ -9,6 +9,9 @@ import type { Fetcher } from "./providers.js";
 
 const injectedAd = "# ppvod-ad-injected v1";
 const discontinuity = "#EXT-X-DISCONTINUITY";
+const clockConcurrency = 4;
+const maxClipDuration = 120;
+const clockTolerance = 0.1;
 
 function playlistLines(body: string): string[] {
   const lines = body.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
@@ -78,7 +81,7 @@ interface HlsOptions { playlists?: PlaylistFetcher; ttlMs?: number; cacheBytes?:
 
 export class HlsPlaylists {
   private key: Buffer;
-  private probes = new Pool(4);
+  private probes = new Pool(clockConcurrency);
   private analysis = new SharedJobs<Analysis>("hls.analysis", 32);
   private progress = new Map<string, Set<number>>();
   private clocks = new SharedJobs<SegmentClock>("hls.clock", 64);
@@ -130,7 +133,7 @@ export class HlsPlaylists {
   }
 
   private async analyze(source: string, snapshot: PlaylistSnapshot, lines: string[], signal: AbortSignal): Promise<[number, number][]> {
-    const key = identity("clock-splice-v1", source, snapshot.base, snapshot.hash, requestHeaders(playlistHeaders), this.playlists.context);
+    const key = identity("clock-splice-v2", source, snapshot.base, snapshot.hash, requestHeaders(playlistHeaders), this.playlists.context);
     const cached = this.results.get(key);
     if (cached) { workCount("hls.analysisHits"); return cached.removals; }
     workCount("hls.analysisMisses");
@@ -175,7 +178,7 @@ export class HlsPlaylists {
       return clocks.get(url)!;
     };
     const spliceBlocks = blocks(lines);
-    const candidates = spliceBlocks.filter(block => block.duration <= 120 && !explicitAd(block, source));
+    const candidates = spliceBlocks.filter(block => block.duration <= maxClipDuration && !explicitAd(block, source));
     // Find the adjacent program segments without scanning the entire prefix for each block.
     const segments = lines.flatMap((line, index) => line.startsWith("#") ? [] : [index]);
     let position = 0;
@@ -185,17 +188,44 @@ export class HlsPlaylists {
       while (segments[position] <= block.end) position++;
       return { block, before, after: lines[segments[position]] };
     });
-    for (let start = 0; start < adjacent.length; start += 16) {
-      if (signal.aborted || Date.now() >= deadline) { failed = true; break; }
-      await Promise.all(adjacent.slice(start, start + 16).map(async ({ block, before, after }) => {
-        if (!before || !after) { failed = true; return; }
-        const first = await clock(block.segments[0]);
-        if (!first || !(first.start >= 0 && first.start <= 2)) return;
-        const [previous, last, next] = await Promise.all([before, block.segments.at(-1)!, after].map(clock));
-        if (previous && last && next && last.end < previous.end &&
-          Math.abs(last.end - first.start - block.duration) <= 0.1 && Math.abs(next.start - previous.end) <= 0.1) breaks.add(block.start);
-      }));
-    }
+    const startingAt = new Map(adjacent.map(candidate => [candidate.block.start, candidate]));
+    // Check short blocks throughout the playlist before routine boundaries can exhaust the probe budget.
+    adjacent.sort((a, b) => a.block.segments.length - b.block.segments.length);
+    const verify = async (initial: typeof adjacent[number]) => {
+      if (!initial.before || !initial.after) { failed = true; return; }
+      const first = await clock(initial.block.segments[0]);
+      if (!first || !(first.start >= 0 && first.start <= 2)) return;
+
+      const before = clock(initial.before);
+      const verifiedStarts: number[] = [];
+      let duration = 0, partStart = first.start;
+      for (let candidate: typeof initial | undefined = initial; candidate?.after; candidate = startingAt.get(candidate.block.end)) {
+        const { block, after } = candidate;
+        duration += block.duration;
+        if (duration > maxClipDuration) return;
+
+        const [previous, last, next] = await Promise.all([before, clock(block.segments.at(-1)!), clock(after)]);
+        if (!previous || !last || !next || last.end >= previous.end ||
+          Math.abs(last.end - partStart - block.duration) > clockTolerance) return;
+
+        verifiedStarts.push(block.start);
+        if (Math.abs(next.start - previous.end) <= clockTolerance) {
+          if (Math.abs(last.end - first.start - duration) <= clockTolerance) {
+            for (const verifiedStart of verifiedStarts) breaks.add(verifiedStart);
+          }
+          return;
+        }
+        if (Math.abs(next.start - last.end) > clockTolerance) return;
+        partStart = next.start;
+      }
+    };
+    let cursor = 0;
+    await Promise.all(adjacent.slice(0, clockConcurrency).map(async () => {
+      while (cursor < adjacent.length) {
+        if (signal.aborted || Date.now() >= deadline) { failed = true; return; }
+        await verify(adjacent[cursor++]);
+      }
+    }));
     return { status: failed ? (verified ? "partial" : "failed") : "completed",
       removals: removalPlan(spliceBlocks, source, breaks), reuseUntil: Number.isFinite(reuseUntil) ? reuseUntil : undefined };
   }
