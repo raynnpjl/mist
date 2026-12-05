@@ -7,7 +7,7 @@ import type { ApiSeason, Title, VideoRequest } from "./metadata.js";
 import { chineseKind, normalized, value, type Kind, type Page, type Vod } from "./model.js";
 import type { Provider } from "./providers.js";
 
-export interface VodMatch { vod: Vod; url: string; group: string; edition?: Edition; inferredLabel?: string }
+export interface VodMatch { vod: Vod; url: string; group: string; edition?: Edition; inferredLabel?: string; lineLabel?: string }
 interface VerifiedRecord {
   vod: Vod;
   kind: Kind;
@@ -172,7 +172,8 @@ export async function discoverVod(provider: Provider, title: Title, request: Vid
         inferred.set(JSON.stringify([entry.url, label.date]), { vod, url: entry.url!, group: entry.group, inferredLabel: entry.label });
       }
       return (result.byEpisode.get(request.episode!) || []).flatMap(({ entry, label }) =>
-        entry.url && (includeExtras || !label.edition) ? [{ vod, url: entry.url, group: entry.group, edition: label.edition }] : []);
+        entry.url && (includeExtras || !label.edition) ? [{ vod, url: entry.url, group: entry.group, edition: label.edition,
+          lineLabel: label.edition ? undefined : JSON.stringify([entry.line, normalized(entry.label)]) }] : []);
     }));
     return matches.flat();
   }

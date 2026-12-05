@@ -16,6 +16,7 @@ export interface MediaInfo {
   audioCodec?: string;
   channelLayout?: string;
   subtitles?: string;
+  vodDuration?: number;
   resolutionEvidence?: ResolutionEvidence;
 }
 type ProbedMedia = Partial<MediaInfo> & { hls?: true };
@@ -94,6 +95,7 @@ interface Playlist {
   height?: number;
   bitrate?: number;
   subtitles?: string;
+  vodDuration?: number;
   sampleRange?: ByteRange;
   init?: Sample;
   headerUnsupported?: boolean;
@@ -116,6 +118,23 @@ function byteRange(raw: string): ByteRange {
 function rangeHeader(range: ByteRange | undefined, cap: number): string {
   const start = range?.start ?? 0;
   return `bytes=${start}-${start + Math.min(range?.length ?? cap, cap) - 1}`;
+}
+
+function playlistDuration(lines: string[]): number | undefined {
+  if (!lines.includes("#EXT-X-ENDLIST") || lines.some(line => /^#EXT-X-(SKIP|I-FRAMES-ONLY|GAP)(:|$)/.test(line))) return;
+  let total = 0, pending: number | undefined;
+  for (const line of lines) {
+    if (line.startsWith("#EXTINF:")) {
+      if (pending !== undefined) return;
+      pending = positive(line.match(/^#EXTINF:(\d+(?:\.\d+)?),/)?.[1]);
+      if (pending === undefined) return;
+    } else if (line && !line.startsWith("#")) {
+      if (pending === undefined) return;
+      total += pending;
+      pending = undefined;
+    }
+  }
+  if (pending === undefined) return positive(total);
 }
 
 export function parsePlaylist(text: string, base: string): Playlist {
@@ -145,7 +164,9 @@ export function parsePlaylist(text: string, base: string): Playlist {
   const initUrl = mapUrl && webUrl(new URL(mapUrl, base).href);
   const headerUnsupported = lines.some(line => /^#EXT-X-(KEY|SESSION-KEY|GAP|DEFINE|I-FRAMES-ONLY|DISCONTINUITY)(:|$)/.test(line)) ||
     !lines.includes("#EXT-X-ENDLIST") || Boolean(map && !initUrl);
+  const vodDuration = playlistDuration(lines);
   return { segment: path ? webUrl(new URL(path, base).href) : undefined,
+    ...(vodDuration ? { vodDuration } : {}),
     ...(sampleRange ? { sampleRange, range: rangeHeader(sampleRange, SAMPLE_BYTES) } : {}),
     ...(initUrl ? { init: { url: initUrl, range: mapRange ? byteRange(mapRange) : undefined } } : {}),
     ...(headerUnsupported ? { headerUnsupported } : {}),
@@ -493,7 +514,7 @@ export class MediaInspector {
       lifetimes.push(url, base);
       found();
       const parsed = parsePlaylist(body, base);
-      for (const field of ["width", "height", "bitrate"] as const) if (parsed[field]) info[field] = parsed[field];
+      for (const field of ["width", "height", "bitrate", "vodDuration"] as const) if (parsed[field]) info[field] = parsed[field];
       if (parsed.subtitles) info.subtitles = parsed.subtitles;
       if (parsed.next) {
         needsFullCheck ||= Boolean(parsed.separateRenditions) || (body.match(/^\s*#EXT-X-STREAM-INF:/gm)?.length ?? 0) > 1 ||

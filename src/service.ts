@@ -1,5 +1,5 @@
 import type { Edition } from "./episodes.js";
-import { discoverVod } from "./vod-discovery.js";
+import { discoverVod, type VodMatch } from "./vod-discovery.js";
 import { MediaInfo, MediaInspector, codecTags } from "./media.js";
 import { MetadataResolver, Title, VideoRequest, parseVideo } from "./metadata.js";
 import { Vod, normalized, value } from "./model.js";
@@ -126,14 +126,27 @@ export class AddonService {
         }));
       }
       const matches = await discoverVod(provider, title, request, season, this.includeEpisodeExtras);
-      const byUrl = new Map<string, Candidate>();
-      for (const { vod, url, group, edition, inferredLabel } of matches) {
-        const previous = byUrl.get(url);
+      const byUrl = new Map<string, { candidate: Candidate; match: VodMatch }>();
+      for (const match of matches) {
+        const { vod, url, group, edition, inferredLabel } = match;
+        const previous = byUrl.get(url)?.candidate;
         const candidate = { source: provider.source, language: language(vod.vod_lang), url, group, edition, inferredLabel, releaseType: releaseType(vod) };
-        if (!previous || matchRank(candidate) < matchRank(previous)) byUrl.set(url, candidate);
+        if (!previous || matchRank(candidate) < matchRank(previous)) byUrl.set(url, { candidate, match });
       }
-      return Promise.all([...byUrl.values()].map(async candidate => ({ candidate,
+      const inspected = await Promise.all([...byUrl.values()].map(async ({ candidate, match }) => ({ candidate, match,
         media: await this.inspector.inspect(candidate.url, this.inspectionTimeoutMs, signal) })));
+      // Providers can repeat a regular episode label for a short clip on the same playback line.
+      const runtimes = new Map<Vod, Map<string, number>>();
+      for (const { match: { vod, lineLabel }, media } of inspected) {
+        if (!lineLabel || !media.vodDuration) continue;
+        let byLabel = runtimes.get(vod);
+        if (!byLabel) runtimes.set(vod, byLabel = new Map());
+        byLabel.set(lineLabel, Math.max(byLabel.get(lineLabel) ?? 0, media.vodDuration));
+      }
+      return inspected.filter(({ match: { vod, lineLabel }, media: { vodDuration } }) => {
+        const longest = lineLabel && runtimes.get(vod)?.get(lineLabel);
+        return !longest || !vodDuration || vodDuration > 15 * 60 || vodDuration * 4 >= longest;
+      });
     })));
     if (results.length && results.every(r => r.status === "rejected")) throw new Error("All stream providers are temporarily unavailable");
     const unique = new Map<string, { candidate: Candidate; media: MediaInfo }>();
