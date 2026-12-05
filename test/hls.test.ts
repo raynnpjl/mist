@@ -128,6 +128,89 @@ test("unlabelled inserted clips are detected from their independent clock and co
   assert.match(await unavailable.read(base, "a".repeat(48), "https://mist.example"), /clip-a\.ts/);
 });
 
+test("an inserted clip can span several discontinuities on any host", async () => {
+  const source = "https://new-provider.example/media/index.m3u8";
+  const tag = "#EXT-X-DISCONTINUITY";
+  const body = ["#EXTM3U", "#EXT-X-TARGETDURATION:5", "#EXTINF:4,", "earlier.ts", tag, "#EXTINF:4,", "before.ts", tag,
+    "#EXTINF:4,", "first.ts", tag, "#EXTINF:3,", "middle.ts", tag, "#EXTINF:2,", "last.ts", tag,
+    "#EXTINF:4,", "after.ts", "#EXT-X-ENDLIST"].join("\n");
+  const clocks = {
+    "earlier.ts": { start: 92, end: 96 }, "before.ts": { start: 96, end: 100 },
+    "first.ts": { start: 1.4, end: 5.4 }, "middle.ts": { start: 5.4, end: 8.4 },
+    "last.ts": { start: 8.4, end: 10.4 }, "after.ts": { start: 100, end: 104 }
+  };
+  const read = (sampledClocks: Partial<typeof clocks>) => new HlsPlaylists("01".repeat(32), async () => new Response(body), async url => {
+    const sample = sampledClocks[new URL(url).pathname.split("/").at(-1)! as keyof typeof clocks];
+    if (!sample) throw new Error("Clock unavailable");
+    return sample;
+  })
+    .read(source, "a".repeat(48), "https://mist.example");
+  const fixed = await read(clocks);
+  assert.equal(fixed, ["#EXTM3U", "#EXT-X-TARGETDURATION:5", "#EXTINF:4,", new URL("earlier.ts", source).href, tag,
+    "#EXTINF:4,", new URL("before.ts", source).href, "#EXTINF:4,", new URL("after.ts", source).href, "#EXT-X-ENDLIST", ""].join("\n"));
+
+  for (const changed of [
+    { "middle.ts": { start: 6.4, end: 9.4 }, "last.ts": { start: 9.4, end: 11.4 } },
+    { "after.ts": { start: 101, end: 105 } },
+    { "last.ts": undefined }
+  ]) {
+    assert.equal(await read({ ...clocks, ...changed }), rewritePlaylist(body, source, relay));
+  }
+});
+
+test("a split ad late in a playlist is verified before routine boundaries consume the budget", async t => {
+  let now = 1000;
+  t.mock.method(Date, "now", () => now);
+  const tag = "#EXT-X-DISCONTINUITY";
+  const program = Array.from({ length: 900 }, (_, i) => `program-${i}.ts`);
+  const body = ["#EXTM3U", "#EXT-X-TARGETDURATION:5", "#EXTINF:4,", "before.ts",
+    ...program.flatMap((uri, i) => [...(i % 5 === 0 ? [tag] : []), "#EXTINF:4,", uri]),
+    tag, "#EXTINF:4,", "clip-a.ts", tag, "#EXTINF:3,", "clip-b.ts", tag, "#EXTINF:4,", "after.ts", "#EXT-X-ENDLIST"].join("\n");
+  const clocks: Record<string, { start: number; end: number }> = {
+    "before.ts": { start: 100, end: 104 }, "clip-a.ts": { start: 1.4, end: 5.4 },
+    "clip-b.ts": { start: 5.4, end: 8.4 }, "after.ts": { start: 3704, end: 3708 }
+  };
+  const playlists = new HlsPlaylists("01".repeat(32), async () => new Response(body), async url => {
+    now += 750;
+    const name = new URL(url).pathname.split("/").at(-1)!;
+    const programSegment = name.match(/^program-(\d+)\.ts$/);
+    if (!programSegment) return clocks[name];
+    const start = 104 + Number(programSegment[1]) * 4;
+    return { start, end: start + 4 };
+  });
+  const fixed = await playlists.read(base, "a".repeat(48), "https://mist.example");
+  assert.deepEqual(fixed.split("\n").filter(line => line.startsWith("https:")),
+    ["before.ts", ...program, "after.ts"].map(uri => new URL(uri, base).href));
+  assert.equal(fixed.split("\n").filter(line => line === tag).length, 180);
+});
+
+test("a slow segment probe does not block later ad candidates from using free probe slots", async () => {
+  const tag = "#EXT-X-DISCONTINUITY";
+  const body = ["#EXTM3U", "#EXT-X-TARGETDURATION:5", "#EXTINF:4,", "before.ts",
+    ...["slow.ts", "scene-a.ts", "scene-b.ts", "scene-c.ts", "clip-a.ts", "clip-b.ts", "after.ts"]
+      .flatMap(uri => [tag, "#EXTINF:4,", uri]), "#EXT-X-ENDLIST"].join("\n");
+  const clocks: Record<string, { start: number; end: number }> = {
+    "before.ts": { start: 96, end: 100 }, "slow.ts": { start: 100, end: 104 },
+    "scene-a.ts": { start: 104, end: 108 }, "scene-b.ts": { start: 108, end: 112 }, "scene-c.ts": { start: 112, end: 116 },
+    "clip-a.ts": { start: 1.4, end: 5.4 }, "clip-b.ts": { start: 5.4, end: 9.4 }, "after.ts": { start: 116, end: 120 }
+  };
+  let release!: () => void;
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  const probed = new Set<string>();
+  const playlists = new HlsPlaylists("01".repeat(32), async () => new Response(body), async url => {
+    const uri = new URL(url).pathname.split("/").at(-1)!;
+    probed.add(uri);
+    if (uri === "slow.ts") await slow;
+    return clocks[uri];
+  });
+  const playback = playlists.read(base, "a".repeat(48), "https://mist.example");
+  try {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(probed.has("after.ts"), "The later break should be checked while the first probe is pending");
+  } finally { release(); }
+  assert.doesNotMatch(await playback, /clip-[ab]\.ts/);
+});
+
 test("ordinary scene boundaries do not exhaust the budget before a later inserted ad", async t => {
   let now = 1000;
   t.mock.method(Date, "now", () => now);
