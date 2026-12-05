@@ -20,7 +20,7 @@ const episodes = [
 ];
 
 function seasonFixture(lines: string[][], name = "冬日之旅", aliases: string[] = [], catalog = episodes, seriesName = "冬日之旅",
-  playlists: Record<string, string> = {}, probe?: MediaProbe) {
+  playlists: Record<string, string | (() => string)> = {}, probe?: MediaProbe) {
   const vod = drama(1, { vod_name: name, vod_year: "2023", type_name: "大陆综艺", vod_play_from: lines.map(() => "m3u8").join("$$$"),
     vod_play_url: lines.map(line => line.join("#")).join("$$$") });
   const fixture = fixtures([vod], 1);
@@ -29,7 +29,7 @@ function seasonFixture(lines: string[][], name = "冬日之旅", aliases: string
     const url = new URL(String(input));
     if (url.hostname !== "api.themoviedb.org") {
       const body = playlists[url.pathname];
-      return body === undefined ? fixture.fetcher(input, options) : new Response(body);
+      return body === undefined ? fixture.fetcher(input, options) : new Response(typeof body === "function" ? body() : body);
     }
     requests.push(url.pathname);
     if (url.pathname.endsWith("/season/1")) return Response.json({ season_number: 1, air_date: "2023-12-22", episodes: catalog });
@@ -102,11 +102,12 @@ test("contradictory number/date claims, out-of-order broadcasts and duplicate id
   }
 });
 
+const playlist = (seconds: number, complete = true) => ["#EXTM3U", "#EXT-X-TARGETDURATION:10",
+  '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
+  ...Array.from({ length: seconds / 10 }, (_, i) => ["#EXTINF:10,", `${i}.ts`]).flat(),
+  ...(complete ? ["#EXT-X-ENDLIST"] : [])].join("\n");
+
 test("identically labelled short clips stay out of full episode results when runtime proves the difference", async () => {
-  const playlist = (seconds: number, complete = true) => ["#EXTM3U", "#EXT-X-TARGETDURATION:10",
-    '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"',
-    ...Array.from({ length: seconds / 10 }, (_, i) => ["#EXTINF:10,", `${i}.ts`]).flat(),
-    ...(complete ? ["#EXT-X-ENDLIST"] : [])].join("\n");
   const fixture = seasonFixture([[
     "第1期$https://video.example/clip.m3u8",
     "第1期$https://video.example/full.m3u8",
@@ -125,6 +126,26 @@ test("identically labelled short clips stay out of full episode results when run
     const streams = await fixture.create(extras).streams("series", "tmdb:210757:1:1");
     assert.deepEqual(streams.map(stream => new URL(stream.url).pathname), extras ? [...paths, "/extra.m3u8"] : paths);
   }
+});
+
+test("duplicate labels trigger a playlist-only runtime retry after a detail timeout", async () => {
+  let fullReads = 0, clipReads = 0;
+  const probes: string[] = [];
+  const fixture = seasonFixture([[
+    "第1期$https://video.example/clip.m3u8", "第1期$https://video.example/full.m3u8"
+  ]], undefined, [], episodes, undefined, {
+    "/full.m3u8": () => {
+      if (++fullReads === 1) throw new DOMException("Detail lookup timed out", "TimeoutError");
+      return playlist(4960);
+    },
+    "/clip.m3u8": () => { clipReads++; return playlist(500); }
+  }, async url => { probes.push(new URL(url).pathname); return { reachable: true, height: 1080 }; });
+
+  const streams = await fixture.create().streams("series", "tmdb:210757:1:1");
+  assert.deepEqual(streams.map(stream => new URL(stream.url).pathname), ["/full.m3u8"]);
+  assert.equal(fullReads, 2);
+  assert.equal(clipReads, 1);
+  assert.deepEqual(probes.sort(), ["/clip.m3u8", "/full.m3u8"]);
 });
 
 test("a dated extra can use verified regular evidence on the same line when the catalog omits the date", async () => {

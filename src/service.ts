@@ -135,18 +135,28 @@ export class AddonService {
       }
       const inspected = await Promise.all([...byUrl.values()].map(async ({ candidate, match }) => ({ candidate, match,
         media: await this.inspector.inspect(candidate.url, this.inspectionTimeoutMs, signal) })));
+      if (inspected.length < 2) return inspected;
+
       // Providers can repeat a regular episode label for a short clip on the same playback line.
-      const runtimes = new Map<Vod, Map<string, number>>();
-      for (const { match: { vod, lineLabel }, media } of inspected) {
-        if (!lineLabel || !media.vodDuration) continue;
-        let byLabel = runtimes.get(vod);
-        if (!byLabel) runtimes.set(vod, byLabel = new Map());
-        byLabel.set(lineLabel, Math.max(byLabel.get(lineLabel) ?? 0, media.vodDuration));
+      const groups = new Map<Vod, Map<string, typeof inspected>>();
+      for (const item of inspected) {
+        const { vod, lineLabel } = item.match;
+        if (!lineLabel || !/\.m3u8$/i.test(new URL(item.candidate.url).pathname)) continue;
+        let byLabel = groups.get(vod);
+        if (!byLabel) groups.set(vod, byLabel = new Map());
+        const group = byLabel.get(lineLabel);
+        if (group) group.push(item);
+        else byLabel.set(lineLabel, [item]);
       }
-      return inspected.filter(({ match: { vod, lineLabel }, media: { vodDuration } }) => {
-        const longest = lineLabel && runtimes.get(vod)?.get(lineLabel);
-        return !longest || !vodDuration || vodDuration > 15 * 60 || vodDuration * 4 >= longest;
-      });
+      const repeated = [...groups.values()].flatMap(byLabel => [...byLabel.values()]).filter(group => group.length > 1);
+      const clips = await Promise.all(repeated.map(async group => {
+        const durations = await Promise.all(group.map(async ({ candidate, media }) =>
+          media.vodDuration ?? await this.inspector.readVodDuration(candidate.url, signal) ?? 0));
+        const longest = durations.reduce((max, duration) => Math.max(max, duration), 0);
+        return group.filter((_, index) => durations[index] > 0 && durations[index] <= 15 * 60 && durations[index] * 4 < longest);
+      }));
+      const excluded = new Set(clips.flat());
+      return inspected.filter(item => !excluded.has(item));
     })));
     if (results.length && results.every(r => r.status === "rejected")) throw new Error("All stream providers are temporarily unavailable");
     const unique = new Map<string, { candidate: Candidate; media: MediaInfo }>();
