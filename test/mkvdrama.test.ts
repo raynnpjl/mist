@@ -425,7 +425,7 @@ test("only MKVDrama searches and displays English then native titles, with alias
     assert.equal(mkv.name, "1080P");
     assert.deepEqual(fixture.seen.filter(item => new URL(item.url).pathname === "/search")
       .map(item => new URL(item.url).searchParams.get("q")), example.searches);
-    assert.ok(streams.some(stream => stream.description === `${example.vodDisplay} S01E02\nBitrate: 2.5 Mbps\nLanguage: Chinese\nSubtitle: Chinese\n红牛云播`));
+    assert.ok(streams.some(stream => stream.description === `${example.vodDisplay} S01E02\nAd: Overlay\nBitrate: 2.5 Mbps\nLanguage: Chinese\nSubtitle: Chinese\n红牛云播`));
     assert.equal(vod.requests.find(url => url.searchParams.has("wd"))?.searchParams.get("wd"), example.vodDisplay);
   }
 });

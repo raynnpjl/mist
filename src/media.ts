@@ -54,13 +54,15 @@ function positive(input: unknown): number | undefined {
 }
 
 export const probeMedia = async (url: string, timeoutMs: number, proxy?: string,
-  scheduler = standaloneProbeScheduler(), signal?: AbortSignal): Promise<Partial<MediaInfo>> => {
+  scheduler = standaloneProbeScheduler(), signal?: AbortSignal, direct = false): Promise<Partial<MediaInfo>> => {
+  const env = direct ? { ...process.env, no_proxy: "*", NO_PROXY: "*" } :
+    proxy ? { ...process.env, no_proxy: "", NO_PROXY: "" } : process.env;
   const stdout = await scheduler.run(["-v", "error", "-protocol_whitelist", "http,https,tcp,tls,crypto,httpproxy",
     ...(proxy ? ["-http_proxy", proxy] : []),
     "-rw_timeout", String(timeoutMs * 1000), "-user_agent", UPSTREAM_HEADERS["User-Agent"],
     "-analyzeduration", "1000000", "-probesize", "262144", "-show_entries",
     "stream=codec_type,codec_name,width,height,channel_layout:stream_tags=language:format=format_name,bit_rate", "-of", "json", url],
-  { timeoutMs, signal, env: proxy ? { ...process.env, no_proxy: "", NO_PROXY: "" } : process.env });
+  { timeoutMs, signal, env });
   return parseProbe(JSON.parse(stdout), url);
 };
 
@@ -227,6 +229,7 @@ interface InspectorOptions {
   lightweight?: boolean;
   sampleProbe?: ReturnType<typeof tsSampleProbe>;
   cacheBytes?: number;
+  pool?: Pool;
 }
 class MediaHttpError extends Error {
   constructor(readonly status: number) { super(`Media HTTP ${status}`); }
@@ -241,12 +244,13 @@ export class MediaInspector {
   private jobs = new SharedJobs<MediaInfo>("media.inspect", 48, () => ({ reachable: false }));
   private verified: ResultCache<VerifiedFacts>;
   private availability: ResultCache<Availability>;
-  private pool = new Pool(8);
+  private pool: Pool;
   private playlists: PlaylistFetcher;
 
   constructor(private fetcher: Fetcher = fetch, private probe: MediaProbe = (url, timeout, signal) =>
     probeMedia(url, timeout, undefined, undefined, signal), private timeoutMs = 6500,
     private options: InspectorOptions = {}) {
+    this.pool = options.pool ?? new Pool(8);
     this.playlists = options.playlists ?? new PlaylistFetcher(fetcher);
     const bytes = options.cacheBytes ?? CACHE_BYTES / 2;
     this.verified = new ResultCache(512, Math.floor(bytes / 2));
