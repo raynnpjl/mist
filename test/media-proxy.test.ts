@@ -5,6 +5,7 @@ import { connect } from "node:net";
 import { once } from "node:events";
 import { spawnSync } from "node:child_process";
 import type { AddressInfo, Socket } from "node:net";
+import { getGlobalDispatcher, ProxyAgent, setGlobalDispatcher } from "undici";
 import { createMediaNetwork } from "../src/media-network.js";
 
 async function proxyFixture(t: TestContext) {
@@ -90,6 +91,21 @@ test("an unset media proxy retains direct fetch", async () => {
   const network = createMediaNetwork({});
   assert.equal(network.fetcher, fetch);
   await network.close();
+});
+
+test("the direct media route also bypasses the global HTTP dispatcher", async t => {
+  const proxy = await proxyFixture(t);
+  const network = createMediaNetwork({ MEDIA_PROXY_URL: proxy.url }, undefined, true);
+  const previous = getGlobalDispatcher();
+  const ambient = new ProxyAgent(proxy.url);
+  setGlobalDispatcher(ambient);
+  t.after(async () => {
+    setGlobalDispatcher(previous);
+    await Promise.all([network.close(), ambient.close()]);
+  });
+  const response = await network.fetcher(`${proxy.origin}/control`);
+  assert.equal(await response.text(), "direct");
+  assert.deepEqual(proxy.requests, []);
 });
 
 const hasFfprobe = spawnSync("ffprobe", ["-version"], { stdio: "ignore", timeout: 2000 }).status === 0;

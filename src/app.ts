@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { addonBuilder, getRouter, Manifest } from "stremio-addon-sdk";
 import { Cache } from "./cache.js";
 import { installationId, Accounts } from "./accounts.js";
-import { STREAM_SOURCES } from "./providers.js";
+import { directMediaProvider, STREAM_SOURCES } from "./providers.js";
 import { AddonService, StreamProvider } from "./service.js";
 import { HlsPlaylists } from "./hls.js";
 import { defaultSettings, parseSettings, RESOLUTIONS, Settings } from "./settings.js";
@@ -12,7 +12,7 @@ import { accessGate } from "./access.js";
 import { observeLoading } from "./loading.js";
 
 export const manifest: Manifest & { stremioAddonsConfig: { issuer: string; signature: string } } = {
-  id: "org.mist.chinese", version: "1.5.7", name: "Mist",
+  id: "org.mist.chinese", version: "1.5.8", name: "Mist",
   description: "HTTP Addon for chinese content",
   stremioAddonsConfig: {
     issuer: "https://stremio-addons.net",
@@ -27,7 +27,8 @@ function manifestFor(req: express.Request): Manifest {
   return { ...manifest, logo: `${req.protocol}://${req.get("host")}/assets/icon.png` };
 }
 
-export function createApp(installations: Accounts, createService: (key: string, settings: Settings) => AddonService, providers: StreamProvider[], playlists: HlsPlaylists, encryptionKey: string) {
+export function createApp(installations: Accounts, createService: (key: string, settings: Settings) => AddonService,
+  providers: StreamProvider[], playlists: HlsPlaylists, encryptionKey: string, directPlaylists?: HlsPlaylists) {
   const routers = new Cache<ReturnType<typeof getRouter>>(512);
   const streamRequest = new AsyncLocalStorage<AbortSignal>();
   const app = express();
@@ -103,11 +104,11 @@ export function createApp(installations: Accounts, createService: (key: string, 
     } catch (error) { next(error); }
   });
 
-  app.get("/:installation/hls/:token.m3u8", async (req, res, next) => {
+  const addPlaylistRoute = (playback: HlsPlaylists) => app.get(`/:installation/${playback.path}/:token.m3u8`, async (req, res, next) => {
     try {
       const id = req.params.installation;
       if (!await installations.get(id)) { next(); return; }
-      const source = playlists.source(req.params.token, id);
+      const source = playback.source(req.params.token, id);
       if (!source) { res.status(400).json({ error: "Invalid playlist link" }); return; }
       res.set({ "Access-Control-Allow-Origin": "*", "Cache-Control": "private, no-store" });
       const disconnect = new AbortController();
@@ -115,7 +116,7 @@ export function createApp(installations: Accounts, createService: (key: string, 
       res.once("close", abort);
       try {
         if (res.destroyed) return;
-        const body = await observeLoading(() => playlists.read(source, id, `${req.protocol}://${req.get("host")}`, disconnect.signal), "playback-playlist");
+        const body = await observeLoading(() => playback.read(source, id, `${req.protocol}://${req.get("host")}`, disconnect.signal), "playback-playlist");
         res.type("application/vnd.apple.mpegurl").send(body);
       } catch (error) {
         if (disconnect.signal.aborted) return;
@@ -130,6 +131,8 @@ export function createApp(installations: Accounts, createService: (key: string, 
       } finally { res.off("close", abort); }
     } catch (error) { next(error); }
   });
+  addPlaylistRoute(playlists);
+  if (directPlaylists) addPlaylistRoute(directPlaylists);
 
   app.use("/:installation", async (req, res, next) => {
     const id = req.params.installation;
@@ -141,9 +144,15 @@ export function createApp(installations: Accounts, createService: (key: string, 
       const router = await routers.get(`${id}:${installation.revision}:${installedManifest.logo}`, 6 * 60 * 60_000, async () => {
         const service = createService(installation.apiKey, installation.settings);
         const builder = new addonBuilder(installedManifest);
-        builder.defineStreamHandler(async args => ({ streams: (await observeLoading(() => service.streams(args.type, args.id, streamRequest.getStore()))).map(stream =>
-          /\.m3u8$/i.test(new URL(stream.url).pathname)
-            ? { ...stream, url: playlists.url(stream.url, id, new URL(installedManifest.logo!).origin) } : stream) }));
+        builder.defineStreamHandler(async args => ({ streams: (await observeLoading(() => service.streams(args.type, args.id, streamRequest.getStore()))).map(stream => {
+          if (!/\.m3u8$/i.test(new URL(stream.url).pathname)) return stream;
+          const playback = directPlaylists && stream.behaviorHints.bingeGroup.startsWith(`mist:${directMediaProvider}:`)
+            ? directPlaylists : playlists;
+          const url = playback.url(stream.url, id, new URL(installedManifest.logo!).origin);
+          if (!playback.hasInsertedAdWarning(stream.url, id)) return { ...stream, url };
+          const [title, ...details] = stream.description.split("\n");
+          return { ...stream, url, description: [title, "Ad: Inserted", ...details].join("\n") };
+        }) }));
         return getRouter(builder.getInterface());
       });
       if (!req.path.startsWith("/stream/")) {

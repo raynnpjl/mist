@@ -6,6 +6,7 @@ import { ApiSource, sourceConfig } from "./config.js";
 
 export const SOURCES = sourceConfig.apis.map(({ id, name }) => ({ id, name }));
 export const STREAM_SOURCES = [...SOURCES, MKVDRAMA_SOURCE];
+export const directMediaProvider = "hongniu";
 export type Source = ApiSource;
 
 export function loadSources(): Source[] { return sourceConfig.apis; }

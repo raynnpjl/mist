@@ -3,7 +3,7 @@ import { discoverVod, type VodMatch } from "./vod-discovery.js";
 import { MediaInfo, MediaInspector, codecTags } from "./media.js";
 import { MetadataResolver, Title, VideoRequest, parseVideo } from "./metadata.js";
 import { Vod, normalized, value } from "./model.js";
-import { Fetcher, Provider } from "./providers.js";
+import { directMediaProvider, Fetcher, Provider } from "./providers.js";
 import { DirectStream } from "./protocol.js";
 import { MkvDrama, MkvFile } from "./mkvdrama.js";
 import { RESOLUTIONS, resolutionFor } from "./resolutions.js";
@@ -17,6 +17,7 @@ interface Candidate { url: string; source: Provider["source"]; group: string; la
 
 const matchRank = (candidate: Candidate) => Number(Boolean(candidate.edition)) * 2 + Number(Boolean(candidate.inferredLabel));
 const shortClipLimit = 15 * 60;
+const providersWithAdOverlays = new Set(["hongniu", "guangsu", "youku", "wujin"]);
 
 function present(candidate: Candidate, title: Title, request: VideoRequest, info: MediaInfo): DirectStream {
   const quality = info.height ? `${Math.round(info.height)}p` : "Unknown";
@@ -34,6 +35,7 @@ function present(candidate: Candidate, title: Title, request: VideoRequest, info
   const sourceName = candidate.host ? `${candidate.source.name} · ${candidate.host}` : candidate.source.name;
   const edition = candidate.edition ? ` ${candidate.edition}` : "";
   const description = [`${candidate.displayName || title.displayName} ${episode}${edition}`,
+    ...(providersWithAdOverlays.has(candidate.source.id) ? ["Ad: Overlay"] : []),
     ...(candidate.inferredLabel ? [`Inferred date: ${candidate.inferredLabel}`] : []), `Bitrate: ${bitrate}`,
     `Language: ${candidate.language || "Unknown"}`, `Subtitle: ${subtitles}`,
     sourceName].join("\n");
@@ -69,7 +71,7 @@ export class AddonService {
   constructor(readonly providers: StreamProvider[], private metadata: MetadataResolver, fetcher: Fetcher = fetch,
     private inspector = new MediaInspector(fetcher), private resolutions = RESOLUTIONS,
     private mkvInspector = new MkvHeaderInspector(fetcher), private resolutionFirst = false, private inspectionTimeoutMs?: number,
-    private includeEpisodeExtras = false) {}
+    private includeEpisodeExtras = false, private directInspector?: MediaInspector) {}
 
   authenticate(): Promise<void> { return this.metadata.authenticate(); }
 
@@ -134,8 +136,9 @@ export class AddonService {
         const candidate = { source: provider.source, language: language(vod.vod_lang), url, group, edition, inferredLabel, releaseType: releaseType(vod) };
         if (!previous || matchRank(candidate) < matchRank(previous)) byUrl.set(url, { candidate, match });
       }
+      const inspector = provider.source.id === directMediaProvider && this.directInspector ? this.directInspector : this.inspector;
       const inspected = await Promise.all([...byUrl.values()].map(async ({ candidate, match }) => ({ candidate, match,
-        media: await this.inspector.inspect(candidate.url, this.inspectionTimeoutMs, signal) })));
+        media: await inspector.inspect(candidate.url, this.inspectionTimeoutMs, signal) })));
       if (inspected.length < 2) return inspected;
 
       // Providers can repeat a regular episode label for a short clip on the same playback line.
@@ -152,7 +155,7 @@ export class AddonService {
       const repeated = [...groups.values()].flatMap(byLabel => [...byLabel.values()]).filter(group => group.length > 1);
       const hidden = await Promise.all(repeated.map(async group => {
         const streams = await Promise.all(group.map(async item => ({ item,
-          duration: item.media.vodDuration ?? await this.inspector.readVodDuration(item.candidate.url, signal) ?? 0 })));
+          duration: item.media.vodDuration ?? await inspector.readVodDuration(item.candidate.url, signal) ?? 0 })));
         const longest = streams.reduce((max, { duration }) => Math.max(max, duration), 0);
         const excluded: typeof group = [];
         const byDetails = new Map<string, typeof streams>();

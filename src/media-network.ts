@@ -1,12 +1,12 @@
-import { ProxyAgent } from "undici";
+import { Agent, ProxyAgent } from "undici";
 import { MediaProbe, probeMedia, probeSegmentClock, SegmentProbe, tsSampleProbe } from "./media.js";
 import { PlaylistFetcher } from "./playlist-fetch.js";
 import { standaloneProbeScheduler } from "./probe-scheduler.js";
 import type { Fetcher } from "./providers.js";
 
-export function createMediaNetwork(env: NodeJS.ProcessEnv = process.env, scheduler = standaloneProbeScheduler()) {
+export function createMediaNetwork(env: NodeJS.ProcessEnv = process.env, scheduler = standaloneProbeScheduler(), direct = false) {
   let proxy: string | undefined;
-  const value = env.MEDIA_PROXY_URL?.trim();
+  const value = direct ? undefined : env.MEDIA_PROXY_URL?.trim();
   if (value) {
     const message = "MEDIA_PROXY_URL must be an HTTP proxy URL without credentials, path, query or fragment; use a trusted private endpoint";
     let url: URL;
@@ -15,12 +15,12 @@ export function createMediaNetwork(env: NodeJS.ProcessEnv = process.env, schedul
       url.pathname !== "/" || url.search || url.hash) throw new Error(message);
     proxy = url.href;
   }
-  const dispatcher = proxy ? new ProxyAgent(proxy) : undefined;
+  const dispatcher = direct ? new Agent() : proxy ? new ProxyAgent(proxy) : undefined;
   const fetcher: Fetcher = dispatcher ? (input, options) => {
     const request = { ...options, dispatcher };
     return fetch(input, request);
   } : fetch;
-  const probe: MediaProbe = (url, timeout, signal) => probeMedia(url, timeout, proxy, scheduler, signal);
+  const probe: MediaProbe = (url, timeout, signal) => probeMedia(url, timeout, proxy, scheduler, signal, direct);
   const segmentProbe: SegmentProbe = (url, timeout, signal) => probeSegmentClock(url, timeout, fetcher, scheduler, signal);
   const playlists = new PlaylistFetcher(fetcher, proxy || "direct");
   return { fetcher, playlists, probe, segmentProbe, sampleProbe: tsSampleProbe(scheduler), close: async () => { await dispatcher?.close(); } };

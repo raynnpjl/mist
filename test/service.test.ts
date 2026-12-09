@@ -35,7 +35,9 @@ test("IMDb and TMDB episodes return Mist sources without any catalog or metadata
     assert.ok(streams.every(s => s.url.endsWith("/1.m3u8")));
     assert.ok(streams.every(s => s.name === "1080P"));
     assert.ok(streams.every(s => {
-      const lines = s.description.split("\n");
+      const lines = s.description.split("\n"), provider = lines.at(-1);
+      assert.equal(lines.includes("Ad: Overlay"), provider === "红牛云播");
+      if (provider === "红牛云播") lines.splice(1, 1);
       return lines.length === 5 && lines[0] === "狂飙 S01E01" && /^Bitrate: [\d.]+ Mbps$/.test(lines[1]) &&
         lines[2] === "Language: Chinese" && lines[3] === "Subtitle: Chinese" && /^(红牛|天堂)云播$/.test(lines[4]);
     }));
@@ -92,7 +94,7 @@ test("release type stays in badge metadata without a Quality line in the descrip
   const service = new AddonService(fixture.providers, new MetadataResolver(fixture.fetcher, "fixture-key"), fixture.fetcher, fixture.inspector);
   const streams = await service.streams("series", "tt26235088:1:1");
   assert.equal(streams[0].name, "1080P");
-  assert.equal(streams[0].description, "狂飙 S01E01\nBitrate: 2.5 Mbps\nLanguage: Chinese\nSubtitle: Chinese\n红牛云播");
+  assert.equal(streams[0].description, "狂飙 S01E01\nAd: Overlay\nBitrate: 2.5 Mbps\nLanguage: Chinese\nSubtitle: Chinese\n红牛云播");
   assert.match(streams[0].behaviorHints.filename, /1080p 1920x1080 WEB-DL H\.264 AAC 2\.0 Chinese/);
 });
 
@@ -102,7 +104,7 @@ test("unavailable quality and bitrate stay explicit without invented badge token
   const service = new AddonService(fixture.providers, new MetadataResolver(fixture.fetcher, "fixture-key"), fixture.fetcher, inspector);
   const streams = await service.streams("series", "tt26235088:1:1");
   assert.equal(streams[0].name, "Unknown");
-  assert.equal(streams[0].description, "狂飙 S01E01\nBitrate: Unavailable\nLanguage: Chinese\nSubtitle: Unknown\n红牛云播");
+  assert.equal(streams[0].description, "狂飙 S01E01\nAd: Overlay\nBitrate: Unavailable\nLanguage: Chinese\nSubtitle: Unknown\n红牛云播");
   assert.ok(!/1080p|WEB-DL|HDR|Atmos/.test(streams[0].behaviorHints.filename));
 });
 
@@ -310,6 +312,121 @@ test("all providers report why repair was bypassed when redirecting playback to 
     assert.ok(warnings.every(args => args[0] === "[Mist HLS] Repair bypassed"));
     assert.ok(warnings.every(args => JSON.stringify(args).includes("upstream-http-403")));
     assert.ok(warnings.every(args => !JSON.stringify(args).includes(id)), "Diagnostics must not log private installation links");
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
+
+test("Hongniu uses direct media for inspection and every playback playlist", async t => {
+  t.mock.method(console, "warn", () => {});
+  const fixture = fixtures([drama()], 5);
+  const providers = fixture.providers.filter(provider => ["hongniu", "liangzi"].includes(provider.source.id));
+  const inspections: string[] = [];
+  const proxyInspector = new MediaInspector(fixture.fetcher);
+  const directInspector = new MediaInspector(fixture.fetcher);
+  t.mock.method(proxyInspector, "inspect", async (url: string) => {
+    inspections.push(`proxy:${new URL(url).hostname}`);
+    return { reachable: true, height: 720 };
+  });
+  t.mock.method(directInspector, "inspect", async (url: string) => {
+    inspections.push(`direct:${new URL(url).hostname}`);
+    return { reachable: true, height: 1080 };
+  });
+  const service = new AddonService(providers, new MetadataResolver(fixture.fetcher, "fixture-key"), fixture.fetcher,
+    proxyInspector, undefined, undefined, undefined, undefined, undefined, directInspector);
+  const played: string[] = [];
+  let failDirect = false;
+  const playback = (route: string): typeof fetch => async input => {
+    const url = new URL(String(input));
+    played.push(`${route}:${url.hostname}${url.pathname}`);
+    if (route === "direct" && failDirect) return new Response(null, { status: 404 });
+    if (url.pathname.endsWith("/media.m3u8"))
+      return new Response("#EXTM3U\n#EXTINF:4,\nvideo.ts\n#EXT-X-ENDLIST\n");
+    return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nmedia.m3u8\n");
+  };
+  const primary = new HlsPlaylists(TEST_ENCRYPTION_KEY, playback("proxy"));
+  const direct = new HlsPlaylists(TEST_ENCRYPTION_KEY, playback("direct"), undefined, { path: "hls-direct" });
+  const installations = await installationFixture().open();
+  const id = await configuredInstallation(installations, "0123456789abcdef0123456789abcdef");
+  const server = createApp(installations, () => service, providers, primary, TEST_ENCRYPTION_KEY, direct).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const { streams } = await (await fetch(`${base}/${id}/stream/series/tt26235088:1:1.json`)).json();
+    const [hongniu, liangzi] = streams;
+    assert.deepEqual(inspections.sort(), ["direct:hongniu.example", "proxy:liangzi.example"]);
+    assert.equal(hongniu.name, "1080P");
+    assert.equal(liangzi.name, "720P");
+    for (const [stream, path] of [[hongniu, "hls-direct"], [liangzi, "hls"]]) {
+      assert.ok(stream.url.startsWith(`${base}/${id}/${path}/`));
+      const master = await (await fetch(stream.url)).text();
+      const child = master.split("\n").find(line => line.startsWith("http"))!;
+      assert.ok(child.startsWith(`${base}/${id}/${path}/`));
+      assert.match(await (await fetch(child)).text(), /video\.ts/);
+    }
+    assert.equal((await fetch(hongniu.url.replace("/hls-direct/", "/hls/"))).status, 400);
+    assert.equal((await fetch(liangzi.url.replace("/hls/", "/hls-direct/"))).status, 400);
+    failDirect = true;
+    assert.equal((await fetch(hongniu.url, { redirect: "manual" })).status, 307);
+    assert.deepEqual(played, [
+      "direct:hongniu.example/1/1.m3u8", "direct:hongniu.example/1/media.m3u8",
+      "proxy:liangzi.example/1/1.m3u8", "proxy:liangzi.example/1/media.m3u8",
+      "direct:hongniu.example/1/1.m3u8"
+    ]);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
+
+test("source cards keep overlay warnings separate from the most recent HLS filtering result", async t => {
+  t.mock.method(console, "warn", () => {});
+  const fixture = fixtures([drama()]);
+  const service = new AddonService(fixture.providers, new MetadataResolver(fixture.fetcher, "fixture-key"), fixture.fetcher, fixture.inspector);
+  let state: "timeout" | "unfiltered" | "recovered" = "timeout";
+  let requests = 0;
+  const fetcher: typeof fetch = async input => {
+    requests++;
+    if (!String(input).endsWith("/variant.m3u8"))
+      return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nvariant.m3u8\n");
+    if (state === "timeout") throw new DOMException("Upstream deadline", "TimeoutError");
+    return new Response(["#EXTM3U", ...(state === "unfiltered" ? ['#EXT-X-KEY:METHOD=AES-128,URI="key.bin"'] : []),
+      "#EXTINF:4,", "before.ts", "# ppvod-ad-injected v1", "#EXT-X-DISCONTINUITY", "#EXTINF:20,", "/ad/clip.ts",
+      "#EXT-X-DISCONTINUITY", "#EXTINF:4,", "after.ts", "#EXT-X-ENDLIST"].join("\n"));
+  };
+  const installations = await installationFixture().open();
+  const id = await configuredInstallation(installations, "0123456789abcdef0123456789abcdef");
+  const server = createApp(installations, () => service, fixture.providers, new HlsPlaylists(TEST_ENCRYPTION_KEY, fetcher), TEST_ENCRYPTION_KEY)
+    .listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const list = async (installation = id) => (await (await fetch(`${base}/${installation}/stream/series/tt26235088:1:1.json`)).json()).streams;
+  try {
+    const [first, other] = await list();
+    assert.match(first.description, /Ad: Overlay/);
+    assert.doesNotMatch(first.description, /Ad: Inserted/);
+    assert.doesNotMatch(other.description, /Ad: (Overlay|Inserted)/);
+    assert.equal(requests, 0);
+    const readMaster = async () => (await (await fetch(first.url)).text()).split("\n").find(line => line.startsWith("http"))!;
+    const variant = await readMaster();
+    const bypass = await fetch(variant, { redirect: "manual" });
+    assert.equal(bypass.status, 307);
+    assert.equal(bypass.headers.get("x-mist-hls-error"), "upstream-timeout");
+    assert.equal(requests, 2, "There is no timeout retry");
+    await readMaster();
+    const [warned, unrelated] = await list();
+    assert.match(warned.description, /Ad: Inserted\nAd: Overlay/);
+    assert.doesNotMatch(unrelated.description, /Ad: Inserted/);
+    const otherId = await configuredInstallation(installations, "0123456789abcdef0123456789abcdef");
+    assert.doesNotMatch((await list(otherId))[0].description, /Ad: Inserted/);
+    assert.equal(requests, 3, "Refreshing cards must not fetch playlists");
+    state = "unfiltered";
+    assert.match(await (await fetch(variant)).text(), /\/ad\/clip\.ts/);
+    assert.match((await list())[0].description, /Ad: Inserted/);
+    state = "recovered";
+    assert.doesNotMatch(await (await fetch(variant)).text(), /\/ad\/clip\.ts/);
+    assert.doesNotMatch((await list())[0].description, /Ad: Inserted/);
+    assert.match((await list())[0].description, /Ad: Overlay/);
+    assert.equal(requests, 5);
   } finally {
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   }
